@@ -1,14 +1,16 @@
 {
   "schema_version": 2,
   "name": "hajimu_crypto",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "ハッシュ・署名・暗号化とパスワード保護",
   "author": "Reo Shiozawa",
   "license": "MIT",
   "language": "C++17",
   "entry": "hajimu_crypto.hjp",
   "platforms": [
-    "macos"
+    "macos",
+    "linux",
+    "windows"
   ],
   "dependencies": {},
   "build": "make"

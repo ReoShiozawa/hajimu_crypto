@@ -2,7 +2,7 @@
 
 ## 公式パッケージの導入
 
-v0.1.0 は macOS arm64 向けです。はじむ v1.6.0 で検証しています。
+v0.1.1 の対象は macOS arm64、Linux x64（Ubuntu 24.04）、Windows x64（MSYS2 UCRT64）です。はじむ v1.6.0 を使用します。
 新しいプロジェクトでは最初に `nihongo pkg init` を実行します。
 
 ```sh
@@ -13,13 +13,24 @@ nihongo pkg add hajimu_crypto
 はじむからは `取り込む "hajimu_crypto" として P` で使用できます。
 以下のビルド手順はソースから開発する場合のものです。
 
-はじむ v1.6.0 用の C++17 プラグイン。暗号処理は libsodium 1.0.20 を使用。
-macOS、Homebrew の libsodium が前提。パッケージ直下で実行する。
+## ソースビルドと試験
+
+はじむ v1.6.0 用の C++17 プラグイン。暗号処理には libsodium を使用。
+
+- macOS：Xcode Command Line Tools、Homebrew の libsodium。
+- Ubuntu 24.04 x64：build-essential、libsodium-dev、試験用の python3。
+- Windows x64：MSYS2 UCRT64 の make、mingw-w64-ucrt-x86_64-gcc、
+  mingw-w64-ucrt-x86_64-libsodium、試験用の mingw-w64-ucrt-x86_64-python。
+  鍵保護にはOS標準の Crypt32 を使用。実行時も UCRT64 の bin を PATH に含める。
+
+パッケージ直下で実行する。Windows 試験にはネイティブ python3 と NTFS のローカル作業領域を使う。
 
 ```sh
 make
 ../../../jp/nihongo examples/quickstart.jp
 make test HAJIMU=../../../jp/nihongo
+# Windows UCRT64
+make test HAJIMU=C:/path/to/hajimu.exe
 ```
 
 Homebrew 以外では make に SODIUM=/path/to/prefix を指定可能。
@@ -43,15 +54,20 @@ mkdir -m 700 private
 ../../../jp/nihongo examples/keyfile.jp
 ```
 
-- 鍵ファイル作成 / create_key_file(path)：32バイトの乱数を生バイナリで新規保存。既存ファイルは上書きしない。
+- 鍵ファイル作成 / create_key_file(path)：32バイトの乱数を新規保存。既存ファイルは上書きしない。
 - 保存鍵暗号化 / encrypt_with_key_file(path, text, aad)：下記 encrypt と同じ暗号文形式。
 - 保存鍵復号 / decrypt_with_key_file(path, box, aad)：認証済み本文を返す。失敗は null。
 
-鍵の直上は自分が所有する専用ディレクトリ（0700）、鍵は自分だけが読める通常ファイル
+macOS・Linux では鍵の直上は自分が所有する専用ディレクトリ（0700）、鍵は自分だけが読める通常ファイル
 （0600）。リンクは使わない。上位パスも第三者が書き換えられない場所を選び、ACL・共有設定を確認する。
 例はテストデータのみ。実運用ではリポジトリ・同期対象外の固定絶対パスを使い、鍵と暗号文を
-分離し、バックアップも保護する。ファイル自体は暗号化されず、同一ユーザーの他プロセスからは
-保護できない。必要ならOSの鍵管理サービスを利用する。
+分離し、バックアップも保護する。macOS・Linux の鍵ファイルは暗号化されない。
+
+Windows では上記 mkdir の代わりに、自分のみアクセス可能なローカル専用フォルダを
+NTFS 権限で用意する。親と上位パスを第三者が変更できないことを確認する（ACL は自動設定しない）。
+暗号鍵・署名鍵を別用途として Windows DPAPI のユーザー単位で保護する。
+別ユーザー・別PC・別OSへの鍵ファイルのコピーは移行手段にならない。
+プロファイルを失う前に復旧手順を確認する。どのOSでも同じユーザーの他プロセスからの保護は保証しない。
 
 ## 保存鍵で署名する
 
@@ -73,7 +89,8 @@ var sig = C["保存鍵署名"](signer, "契約書:123")
 各段階で null なら中止する。公開鍵は配布前に信頼できる場所に固定し、
 検証側は署名に添付された未知の公開鍵を信用しない。用途識別子は取り違え防止用で、
 ファイル自体の改変検知や暗号化ではない。既存の暗号鍵ファイルは変更不要。
-親ディレクトリを開いて所有者・権限を検査し、同じ記述子から鍵を作成・読み込みする。
+macOS・Linux は親ディレクトリを開いて所有者・権限を検査し、同じ記述子から鍵を作成・読み込みする。
+Windows は直上ディレクトリとファイルの再解析ポイント、複数ハードリンクを拒否する。
 
 ## API
 

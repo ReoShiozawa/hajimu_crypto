@@ -1,15 +1,17 @@
 from pathlib import Path
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 
-binary = Path(sys.argv[1]).resolve()
+binary = Path(sys.argv[1]).resolve().as_posix()
 root = Path(__file__).resolve().parents[1]
 
 
 def run(script):
-    return subprocess.run([binary, script], check=True, timeout=25, cwd=root,
+    return subprocess.run([binary, Path(script).as_posix()], check=True, timeout=25, cwd=root,
                           capture_output=True, encoding="utf-8").stdout.splitlines()
 
 
@@ -34,21 +36,25 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     private = folder / "private"
     private.mkdir(mode=0o700)
     keypath = private / "records.key"
-    (folder / "hajimu_crypto.hjp").symlink_to(root / "hajimu_crypto.hjp")
+    shutil.copyfile(root / "hajimu_crypto.hjp", folder / "hajimu_crypto.hjp")
     for example in ["init_key.jp", "keyfile.jp"]:
-        result = subprocess.run([binary, root / "examples" / example], cwd=folder, check=True,
+        result = subprocess.run([binary, (root / "examples" / example).as_posix()], cwd=folder, check=True,
                                 capture_output=True, encoding="utf-8", timeout=25)
         assert result.stdout.splitlines() == ["真"] and not result.stderr
-    assert keypath.stat().st_mode & 0o777 == 0o600 and keypath.stat().st_size == 32
-    path = str(keypath)
+    if os.name == "nt":
+        assert keypath.stat().st_size > 32
+    else:
+        assert keypath.stat().st_mode & 0o777 == 0o600 and keypath.stat().st_size == 32
+    path = keypath.as_posix()
     box = call("encrypt_with_key_file", path, "test", "id")
     call("create_key_file", path, fail=True)
     assert call("decrypt_with_key_file", path, box, "id") == "test"
     call("decrypt_with_key_file", path, box, "other", fail=True)
     signing = private / "signing.key"
-    sp = str(signing)
+    sp = signing.as_posix()
     assert call("署名鍵ファイル作成", sp) == "真"
-    assert signing.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert signing.stat().st_mode & 0o777 == 0o600
     public = call("public_key_from_file", sp)
     signature = call("保存鍵署名", sp, "請求書")
     assert call("verify", public, "請求書", signature) == "真"
@@ -59,25 +65,36 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     call("sign_with_key_file", path, "本文", fail=True)
     call("encrypt_with_key_file", sp, "本文", "", fail=True)
     assert not list(private.glob(".hjp-*"))
-    alias = folder / "alias"
-    alias.symlink_to(private, target_is_directory=True)
-    call("create_signing_key_file", str(alias / "blocked.key"), fail=True)
-    call("public_key_from_file", str(alias / signing.name), fail=True)
-    signing.chmod(0o640)
-    call("sign_with_key_file", sp, "本文", fail=True)
-    signing.chmod(0o600)
+    hard = private / "hard.key"
+    os.link(signing, hard)
+    call("public_key_from_file", hard.as_posix(), fail=True)
+    hard.unlink()
+    if os.name == "nt":
+        call("create_key_file", path+":stream", fail=True)
+        raw = private / "raw.key"
+        raw.write_bytes(bytes(32))
+        call("encrypt_with_key_file", raw.as_posix(), "test", "", fail=True)
+    else:
+        alias = folder / "alias"
+        alias.symlink_to(private, target_is_directory=True)
+        call("create_signing_key_file", str(alias / "blocked.key"), fail=True)
+        call("public_key_from_file", str(alias / signing.name), fail=True)
+        signing.chmod(0o640)
+        call("sign_with_key_file", sp, "本文", fail=True)
+        signing.chmod(0o600)
     with signing.open("r+b") as keyfile:
         keyfile.write(b"?")
     call("public_key_from_file", sp, fail=True)
     signing.write_bytes(b"short")
     call("sign_with_key_file", sp, "", fail=True)
-    link = private / "link"
-    link.symlink_to(keypath)
-    call("encrypt_with_key_file", str(link), "", "", fail=True)
-    keypath.chmod(0o644)
-    call("decrypt_with_key_file", path, box, "id", fail=True)
-    private.chmod(0o755)
-    call("create_key_file", str(private / "other"), fail=True)
+    if os.name != "nt":
+        link = private / "link"
+        link.symlink_to(keypath)
+        call("encrypt_with_key_file", str(link), "", "", fail=True)
+        keypath.chmod(0o644)
+        call("decrypt_with_key_file", path, box, "id", fail=True)
+        private.chmod(0o755)
+        call("create_key_file", str(private / "other"), fail=True)
     assert call("sha256", "abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert len(call("乱数生成", 1)) == 2
     for v in [0, 1.5, 65537, "2"]:

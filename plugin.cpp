@@ -5,9 +5,14 @@
 #include <sodium.h>
 #include <string_view>
 #include <filesystem>
+#ifdef _WIN32
+#include <wincrypt.h>
+#include <dpapi.h>
+#else
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#endif
 
 namespace {
 using Byte = unsigned char;
@@ -74,16 +79,20 @@ static Value hashPassword(int,Args a){
     return textValue(out);
 }
 static Value verifyPassword(int,Args a){
-    auto p=input(a[0],4096), h=input(a[1],crypto_pwhash_STRBYTES-1);
+    auto p=input(a[0],4096);
+    string h(input(a[1],crypto_pwhash_STRBYTES-1));
     // Bound verifier cost even for attacker-controlled PHC parameters.
     constexpr string_view prefix="$argon2id$v=19$m=65536,t=2,p=1$";
-    check(!p.empty() && h.substr(0,prefix.size())==prefix &&
-          crypto_pwhash_str_needs_rehash(h.data(),crypto_pwhash_OPSLIMIT_INTERACTIVE,
+    check(!p.empty() && string_view(h).substr(0,prefix.size())==prefix &&
+          crypto_pwhash_str_needs_rehash(h.c_str(),crypto_pwhash_OPSLIMIT_INTERACTIVE,
                                          crypto_pwhash_MEMLIMIT_INTERACTIVE)==0,"未対応のパスワード形式です");
-    return hajimu_bool(!crypto_pwhash_str_verify(h.data(),p.data(),p.size()));
+    return hajimu_bool(!crypto_pwhash_str_verify(h.c_str(),p.data(),p.size()));
 }
 constexpr size_t nonceSize=crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
 constexpr size_t overhead=nonceSize+crypto_aead_xchacha20poly1305_ietf_ABYTES;
+#ifdef _WIN32
+#include "windows_keys.hpp"
+#else
 struct File {
     int fd;
     explicit File(int value):fd(value){}
@@ -143,6 +152,7 @@ static Buffer loadKey(const Value& v,bool signing=false){
     check(read(file.fd,k.data(),k.size())==32,"鍵の読込失敗");
     return k;
 }
+#endif
 template<bool fromFile> static Value seal(int,Args a){
     auto k=fromFile?loadKey(a[0]):decode(a[0],32,32);
     auto m=input(a[1]), aad=input(a[2]);
