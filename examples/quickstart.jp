@@ -1,0 +1,9 @@
+取り込む "./hajimu_crypto.hjp" として C
+var key = C["鍵生成"]()
+var box = C["暗号化"](key, "秘密", "record:1")
+表示(C["復号"](key, box, "record:1"))
+var seed = C["generate_key"]()
+var sig = C["署名"](seed, "本文")
+表示(C["署名検証"](C["公開鍵"](seed), "本文", sig))
+var phc = C["パスワード保護"]("テスト用")
+表示(C["パスワード照合"]("テスト用", phc))

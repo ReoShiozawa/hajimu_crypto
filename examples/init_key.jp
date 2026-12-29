@@ -1,0 +1,2 @@
+取り込む "./hajimu_crypto.hjp" として C
+表示(C["鍵ファイル作成"]("./private/records.key"))
