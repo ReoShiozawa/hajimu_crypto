@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -53,6 +54,20 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     signing = private / "signing.key"
     sp = signing.as_posix()
     assert call("署名鍵ファイル作成", sp) == "真"
+    (folder / "examples").mkdir()
+    shutil.copyfile(root / "examples/quickstart.jp", folder / "examples/quickstart.jp")
+    result = subprocess.run([binary, (root / "examples/file_sign.jp").as_posix()], cwd=folder,
+                            check=True, capture_output=True, encoding="utf-8", timeout=25)
+    assert result.stdout.splitlines() == ["真", "真"] and not result.stderr
+    shutil.copyfile(root / "examples/advanced.jp", folder / "examples/advanced.jp")
+    result = subprocess.run([binary, "examples/advanced.jp"], cwd=folder, check=True,
+                            capture_output=True, encoding="utf-8", timeout=25)
+    assert result.stdout.splitlines() == ["真"]*3 and not result.stderr
+    assert (private / "restored.jp").read_bytes() == (folder / "examples/quickstart.jp").read_bytes()
+    shutil.copyfile(root / "examples/workflow.jp", folder / "examples/workflow.jp")
+    result = subprocess.run([binary, "examples/workflow.jp"], cwd=folder, check=True,
+                            capture_output=True, encoding="utf-8", timeout=25)
+    assert result.stdout.splitlines() == ["真", "真", "偽"] and not result.stderr, result
     if os.name != "nt":
         assert signing.stat().st_mode & 0o777 == 0o600
     public = call("public_key_from_file", sp)
@@ -64,6 +79,173 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     assert call("sign_with_key_file", sp, "請求書") == signature
     call("sign_with_key_file", path, "本文", fail=True)
     call("encrypt_with_key_file", sp, "本文", "", fail=True)
+
+    # 鍵・暗号文・署名の形式は従来の文字列 API と共通。
+    binary_key = call("generate_key")
+    binary_seed = call("generate_key")
+    binary_pub = call("public_key", binary_seed)
+    payload = list("請求書".encode())
+    assert call("保存鍵バイト列署名", sp, payload) == signature
+    assert call("verify_bytes", public, payload, signature) == "真"
+    assert call("sign_bytes", binary_seed, payload) == call("sign", binary_seed, "請求書")
+    text_box = call("encrypt", binary_key, "請求書", "記録")
+    assert json.loads(call("バイト列復号", binary_key, text_box, list("記録".encode()))) == payload
+    byte_box = call("バイト列暗号化", binary_key, payload, "記録")
+    assert call("decrypt", binary_key, byte_box, "記録") == "請求書"
+    context = [255, 0, 42]
+    for packet in [[], [0], [255, 0, 128, 0], list(range(256))]:
+        assert call("sha256_bytes", packet) == hashlib.sha256(bytes(packet)).hexdigest()
+        sealed = call("encrypt_bytes", binary_key, packet, context)
+        assert len(sealed) == (len(packet)+40)*2
+        assert json.loads(call("decrypt_bytes", binary_key, sealed, context)) == packet
+        assert call("encrypt_bytes", binary_key, packet, context) != sealed
+        detached = call("バイト列署名", binary_seed, packet)
+        assert call("バイト列署名検証", binary_pub, packet, detached) == "真"
+        assert call("verify_bytes", binary_pub, packet+[0], detached) == "偽"
+        saved_sig = call("sign_bytes_with_key_file", sp, packet)
+        assert call("verify_bytes", public, packet, saved_sig) == "真"
+    call("decrypt_bytes", binary_key, sealed, [255, 0, 43], fail=True)
+    call("decrypt_bytes", call("鍵生成"), sealed, context, fail=True)
+    modified = sealed[:-2]+format(int(sealed[-2:], 16)^1, "02x")
+    call("decrypt_bytes", binary_key, modified, context, fail=True)
+    call("decrypt_bytes", binary_key, "01"*39, context, fail=True)
+    call("sign_bytes_with_key_file", path, packet, fail=True)
+    call("verify_bytes", public, packet, "zz"*64, fail=True)
+    for invalid in ["abc", 1, [-1], [256], [1.5], ["1"], [True], [[12]]]:
+        call("バイト列ハッシュ", invalid, fail=True)
+        call("encrypt_bytes", binary_key, invalid, "", fail=True)
+        call("sign_bytes", binary_seed, invalid, fail=True)
+        call("verify_bytes", binary_pub, invalid, detached, fail=True)
+    call("encrypt_bytes", binary_key, [], [256], fail=True)
+    call("decrypt_bytes", binary_key, sealed, [1.5], fail=True)
+
+    # RFC 8032 7.3 の Ed25519ph 署名と照合する。
+    data = folder / "検査対象.bin"
+    target = data.as_posix()
+    data.write_bytes(b"abc")
+    file_seed = "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42"
+    file_pk = "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf"
+    detached = call("ファイル署名", file_seed, target)
+    assert detached == ("98a70222f0b8121aa9d30f813d683f809e462b469c7ff87639499bb94e6dae41"
+                        "31f85042463c2a355a2003d062adf5aaa10b8c61e636062aaad11c2a26083406")
+    assert call("verify_file", file_pk, target, detached) == "真"
+    assert call("verify", file_pk, "abc", detached) == "偽"
+    assert call("verify_file", file_pk, target, call("sign", file_seed, "abc")) == "偽"
+    assert call("sha256_file", target) == call("sha256", "abc")
+    data.write_bytes(b"")
+    assert call("ファイルハッシュ", target) == hashlib.sha256(b"").hexdigest()
+    assert call("verify_file", file_pk, target, call("sign_file", file_seed, target)) == "真"
+
+    # 文字列の上限を超え、ブロック境界の後ろにもデータを置く。
+    chunk = bytes(range(256))*256
+    digest = hashlib.sha256()
+    with data.open("wb") as stream:
+        for _ in range(256):
+            stream.write(chunk)
+            digest.update(chunk)
+        stream.write(b"\0\r\n\xff")
+        digest.update(b"\0\r\n\xff")
+    assert call("sha256_file", target) == digest.hexdigest()
+    assert call("ファイルハッシュ照合", target, digest.hexdigest().upper()) == "真"
+    encrypted = folder / "保管.hss"
+    restored = folder / "復元.bin"
+    enc, dest = encrypted.as_posix(), restored.as_posix()
+    assert call("encrypt_file_with_key_file", path, target, enc, "資料:1") == "真"
+    other_key = (private / "other-encryption.key").as_posix()
+    assert call("create_key_file", other_key) == "真"
+    call("decrypt_file_with_key_file", other_key, enc, dest, "資料:1", fail=True)
+    call("decrypt_file_with_key_file", path, enc, dest, "資料:2", fail=True)
+    assert not restored.exists() and not list(folder.glob(".hjp-*"))
+    assert call("decrypt_file_with_key_file", path, enc, dest, "資料:1") == "真"
+    assert call("sha256_file", dest) == digest.hexdigest()
+    if os.name != "nt":
+        assert not (restored.stat().st_mode & 0o077 or encrypted.stat().st_mode & 0o077)
+    encrypted.unlink()
+    restored.unlink()
+    file_sig = call("保存鍵ファイル署名", sp, target)
+    assert call("sign_file_with_key_file", sp, target) == file_sig
+    assert call("ファイル署名検証", public, target, file_sig) == "真"
+    assert call("verify_file", file_pk, target, file_sig) == "偽"
+    with data.open("r+b") as stream:
+        stream.seek(-1, os.SEEK_END)
+        stream.write(b"!")
+    assert call("verify_file", public, target, file_sig) == "偽"
+    assert call("verify_file_sha256", target, digest.hexdigest()) == "偽"
+    call("verify_file_sha256", target, "zz"*32, fail=True)
+    call("verify_file", public, target, file_sig[:-2], fail=True)
+    call("sign_file", "bad", target, fail=True)
+    call("sign_file_with_key_file", path, target, fail=True)
+    if os.name != "nt":
+        link = folder / "linked.bin"
+        link.symlink_to(data)
+        call("sha256_file", link.as_posix(), fail=True)
+        fifo = folder / "pipe"
+        os.mkfifo(fifo)
+        call("sign_file_with_key_file", sp, fifo.as_posix(), fail=True)
+    # 空、境界の前後、複数ブロックで形式とサイズを確認する。
+    key = call("鍵生成")
+    for size in [0, 1, 65535, 65536, 65537, 131072, 131075]:
+        raw = (chunk*3)[:size]
+        data.write_bytes(raw)
+        aad = "a"*4096 if not size else "用途:1"
+        assert call("ファイル暗号化", key, target, enc, aad) == "真"
+        sealed = encrypted.read_bytes()
+        assert sealed[:8] == b"HJPSS001"
+        assert len(sealed) == 32 + size + 17*max(1, (size+65535)//65536)
+        assert call("ファイル復号", key, enc, dest, aad) == "真"
+        assert restored.read_bytes() == raw
+        encrypted.unlink()
+        restored.unlink()
+    assert call("encrypt_file", key, target, enc, aad) == "真"
+    assert encrypted.read_bytes() != sealed
+    assert call("decrypt_file", key, enc, dest, aad) == "真"
+    assert restored.read_bytes() == raw
+    restored.unlink()
+    # 先頭・中間・最終の改変、認証済みブロック単位の欠落や追記も拒否する。
+    frame = 65536+17
+    invalid = [b"", sealed[:32], sealed[:-1], sealed[:32+frame], sealed+b"x",
+               sealed+sealed[-20:], sealed[:32]+sealed[32+frame:],
+               sealed[:32]+sealed[32+frame:32+2*frame]+sealed[32:32+frame]+sealed[32+2*frame:]]
+    for pos in [0, 8, 32, 32+frame, len(sealed)-1]:
+        invalid.append(sealed[:pos]+bytes([sealed[pos]^1])+sealed[pos+1:])
+    for damaged in invalid:
+        encrypted.write_bytes(damaged)
+        call("decrypt_file", key, enc, dest, aad, fail=True)
+        assert not restored.exists() and not list(folder.glob(".hjp-*"))
+    encrypted.write_bytes(sealed)
+    call("decrypt_file", key, enc, dest, "別用途", fail=True)
+    call("decrypt_file", call("鍵生成"), enc, dest, aad, fail=True)
+    call("encrypt_file", key, target, dest, "a"*4097, fail=True)
+    call("encrypt_file", "ab", target, dest, "", fail=True)
+    call("保存鍵ファイル暗号化", sp, target, dest, "", fail=True)
+    call("保存鍵ファイル復号", sp, enc, dest, aad, fail=True)
+    assert not restored.exists()
+    restored.write_bytes(b"original")
+    call("decrypt_file", key, enc, dest, aad, fail=True)
+    call("encrypt_file", key, target, enc, aad, fail=True)
+    call("encrypt_file", key, target, target, aad, fail=True)
+    assert restored.read_bytes() == b"original" and data.read_bytes() == raw
+    assert encrypted.read_bytes() == sealed and not list(folder.glob(".hjp-*"))
+    restored.unlink()
+    if os.name != "nt":
+        restored.symlink_to(data)
+        call("decrypt_file", key, enc, dest, aad, fail=True)
+        assert restored.is_symlink() and data.read_bytes() == raw
+        restored.unlink()
+        # 疎ファイルで上限超過時に読み込みを開始しないことを確認する。
+        with data.open("wb") as sparse:
+            sparse.truncate((64 << 30)+1)
+        call("encrypt_file", key, target, dest, "", fail=True)
+        with data.open("wb") as sparse:
+            sparse.truncate(32+(64 << 30)+17*(1 << 20)+1)
+        call("decrypt_file", key, target, dest, "", fail=True)
+        assert not restored.exists() and not list(folder.glob(".hjp-*"))
+    data.unlink()
+    for invalid_path in ["", target, folder.as_posix()]:
+        call("sha256_file", invalid_path, fail=True)
+        call("verify_file", public, invalid_path, file_sig, fail=True)
+        call("sign_file_with_key_file", sp, invalid_path, fail=True)
+
     assert not list(private.glob(".hjp-*"))
     hard = private / "hard.key"
     os.link(signing, hard)
@@ -124,6 +306,8 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     assert sig == ("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
                    "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
     assert call("verify", pk, "", sig) == "真"
+    assert call("sign_bytes", seed, []) == sig
+    assert call("verify_bytes", pk, [], sig) == "真"
     assert call("verify", pk, "a", sig) == "偽"
     call("verify", pk, "", sig[:-1], fail=True)
 print("crypto OK")

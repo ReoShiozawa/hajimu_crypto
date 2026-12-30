@@ -1,0 +1,10 @@
+取り込む "./hajimu_crypto.hjp" として C
+var keyPath = "./private/records.key"
+var source = "./examples/quickstart.jp"
+var backup = "./private/backup.hss"
+var restored = "./private/restored.jp"
+var context = "backup:quickstart:1"
+var digest = C["ファイルハッシュ"](source)
+表示(C["保存鍵ファイル暗号化"](keyPath, source, backup, context))
+表示(C["保存鍵ファイル復号"](keyPath, backup, restored, context))
+表示(C["ファイルハッシュ照合"](restored, digest))

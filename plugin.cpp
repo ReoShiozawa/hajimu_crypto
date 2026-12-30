@@ -9,10 +9,12 @@
 #include <wincrypt.h>
 #include <dpapi.h>
 #else
+#include <cerrno>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #endif
+#include "output.hpp"
 
 namespace {
 using Byte = unsigned char;
@@ -35,6 +37,28 @@ struct Buffer : vector<Byte>{
     Buffer(const Buffer&)=delete;
     ~Buffer(){if(!empty()) sodium_memzero(data(),size());}
 };
+// はじむの配列は各要素が Value なので、文字列とは別に上限を設ける。
+constexpr size_t maxBytes=1<<20;
+static string_view byteInput(const Value& v,Buffer& buf){
+    init();
+    int n=len(v);
+    check(size_t(n)<=maxBytes,"バイト列は1 MiBまでです");
+    if(!n) return "";
+    buf.resize(n);
+    for(int i=0;i<n;i++) buf[i]=Byte(integer(v.array.elements[i],0,255));
+    return {reinterpret_cast<const char*>(buf.data()),buf.size()};
+}
+static Value byteOutput(const Byte* data,size_t size){
+    auto out=hajimu_array();
+    try{
+        for(size_t i=0;i<size;i++) hajimu_array_push(&out,hajimu_number(data[i]));
+    }catch(...){
+        sodium_memzero(out.array.elements,size_t(out.array.length)*sizeof(Value));
+        hostFree(out.array.elements);
+        throw;
+    }
+    return out;
+}
 struct WipedText {
     string value;
     ~WipedText(){sodium_memzero(value.data(),value.size());}
@@ -64,8 +88,9 @@ static Value key(int,Args){
     randombytes_buf(b.data(),b.size());
     return hexOut(b);
 }
-static Value digest(int,Args a){
-    auto s=input(a[0]);
+template<bool binary> static Value digest(int,Args a){
+    Buffer data;
+    auto s=binary?byteInput(a[0],data):input(a[0]);
     Buffer b(crypto_hash_sha256_BYTES);
     crypto_hash_sha256(b.data(),bytes(s),s.size());
     return hexOut(b);
@@ -153,22 +178,30 @@ static Buffer loadKey(const Value& v,bool signing=false){
     return k;
 }
 #endif
-template<bool fromFile> static Value seal(int,Args a){
+static string_view additionalData(const Value& v,Buffer& buf,bool binary){
+    if(!binary) return input(v);
+    return v.type==VALUE_STRING?input(v,maxBytes):byteInput(v,buf);
+}
+template<bool fromFile,bool binary=false> static Value seal(int,Args a){
     auto k=fromFile?loadKey(a[0]):decode(a[0],32,32);
-    auto m=input(a[1]), aad=input(a[2]);
+    Buffer data,context;
+    auto m=binary?byteInput(a[1],data):input(a[1]);
+    auto aad=additionalData(a[2],context,binary);
     Buffer b(overhead+m.size());
     randombytes_buf(b.data(),nonceSize);
     check(!crypto_aead_xchacha20poly1305_ietf_encrypt(b.data()+nonceSize,nullptr,bytes(m),m.size(),
           bytes(aad),aad.size(),nullptr,b.data(),k.data()),"暗号化失敗");
     return hexOut(b);
 }
-template<bool fromFile> static Value unseal(int,Args a){
+template<bool fromFile,bool binary=false> static Value unseal(int,Args a){
     auto k=fromFile?loadKey(a[0]):decode(a[0],32,32);
-    auto b=decode(a[1],overhead,overhead+(16<<20));
-    auto aad=input(a[2]);
+    auto b=decode(a[1],overhead,overhead+(binary?maxBytes:16<<20));
+    Buffer context;
+    auto aad=additionalData(a[2],context,binary);
     Buffer m(b.size()-overhead+1);
     check(!crypto_aead_xchacha20poly1305_ietf_decrypt(m.data(),nullptr,nullptr,b.data()+nonceSize,
           b.size()-nonceSize,bytes(aad),aad.size(),b.data(),k.data()),"認証失敗");
+    if(binary) return byteOutput(m.data(),m.size()-1);
     WipedText plain{string(reinterpret_cast<char*>(m.data()),m.size()-1)};
     return textValue(plain.value);
 }
@@ -178,24 +211,131 @@ template<bool fromFile> static Value publicKey(int,Args a){
     check(!crypto_sign_seed_keypair(pk.data(),sk.data(),seed.data()),"鍵生成失敗");
     return hexOut(pk);
 }
-template<bool fromFile> static Value signMessage(int,Args a){
+template<bool fromFile,bool binary=false> static Value signMessage(int,Args a){
     auto seed=fromFile?loadKey(a[0],true):decode(a[0],32,32);
-    auto m=input(a[1]);
+    Buffer data;
+    auto m=binary?byteInput(a[1],data):input(a[1]);
     Buffer pk(32), sk(64), sig(64);
     check(!crypto_sign_seed_keypair(pk.data(),sk.data(),seed.data()) &&
           !crypto_sign_detached(sig.data(),nullptr,bytes(m),m.size(),sk.data()),"署名失敗");
     return hexOut(sig);
 }
-static Value verify(int,Args a){
+template<bool binary> static Value verify(int,Args a){
     auto pk=decode(a[0],32,32), sig=decode(a[2],64,64);
-    auto m=input(a[1]);
+    Buffer data;
+    auto m=binary?byteInput(a[1],data):input(a[1]);
     return hajimu_bool(!crypto_sign_verify_detached(sig.data(),bytes(m),m.size(),pk.data()));
+}
+class FileInput {
+#ifdef _WIN32
+    NativeFile file{INVALID_HANDLE_VALUE};
+#else
+    File file{-1};
+#endif
+    uint64_t left;
+    size_t readSome(Byte* dest,size_t size){
+#ifdef _WIN32
+        DWORD count=0;
+        check(ReadFile(file.handle,dest,DWORD(size),&count,nullptr),"ファイル読込失敗");
+#else
+        ssize_t count;
+        do{count=::read(file.fd,dest,size);}while(count<0 && errno==EINTR);
+        check(count>=0,"ファイル読込失敗");
+#endif
+        return size_t(count);
+    }
+public:
+    explicit FileInput(const Value& path){
+        auto name=str(path);
+        check(!name.empty(),"ファイル名が必要です");
+#ifdef _WIN32
+        auto full=filesystem::absolute(filesystem::u8path(name));
+        check(full.root_name().native().size()==2 && full.native().find(L':',2)==wstring::npos,
+              "ローカルファイルを指定してください");
+        file.handle=CreateFileW(full.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                                FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+        BY_HANDLE_FILE_INFORMATION info{};
+        check(GetFileType(file.handle)==FILE_TYPE_DISK && GetFileInformationByHandle(file.handle,&info) &&
+              !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),
+              "通常ファイルを開けません");
+        left=(uint64_t(info.nFileSizeHigh)<<32)|info.nFileSizeLow;
+#else
+        file.fd=open(name.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+        struct stat info{};
+        check(file.fd>=0 && !fstat(file.fd,&info) && S_ISREG(info.st_mode) && info.st_size>=0,
+              "通常ファイルを開けません");
+        left=uint64_t(info.st_size);
+#endif
+    }
+    uint64_t remaining()const{return left;}
+    // 短い読み取りを補い、暗号ブロックの境界を保つ。
+    void take(Byte* dest,size_t size){
+        check(size<=left,"ファイル長が不足しています");
+        while(size){
+            auto count=readSome(dest,size);
+            check(count!=0,"読込中にファイルが短くなりました");
+            dest+=count;
+            size-=count;
+            left-=count;
+        }
+    }
+    void finish(){
+        Byte extra;
+        check(!left && !readSome(&extra,1),"読込中にファイル長が変化しました");
+    }
+};
+constexpr size_t blockSize=64*1024;
+template<class Update> static void streamFile(const Value& path,Update update){
+    FileInput file(path);
+    Buffer block(blockSize);
+    while(file.remaining()){
+        auto count=size_t(min<uint64_t>(file.remaining(),block.size()));
+        file.take(block.data(),count);
+        check(!update(block.data(),count),"ファイル処理失敗");
+    }
+    file.finish();
+}
+#include "secretstream.hpp"
+template<bool compare> static Value digestFile(int,Args a){
+    init();
+    constexpr size_t size=crypto_hash_sha256_BYTES;
+    auto expected=compare?decode(a[1],size,size):Buffer{};
+    crypto_hash_sha256_state state;
+    check(!crypto_hash_sha256_init(&state),"ハッシュ初期化失敗");
+    streamFile(a[0],[&](const Byte* p,size_t n){return crypto_hash_sha256_update(&state,p,n);});
+    Buffer digest(size);
+    check(!crypto_hash_sha256_final(&state,digest.data()),"ハッシュ計算失敗");
+    if(compare) return hajimu_bool(!sodium_memcmp(expected.data(),digest.data(),size));
+    return hexOut(digest);
+}
+static void prehash(crypto_sign_ed25519ph_state& state,const Value& path){
+    // ファイル専用の Ed25519ph。文字列署名の Ed25519 とは別形式。
+    check(!crypto_sign_ed25519ph_init(&state),"署名初期化失敗");
+    streamFile(path,[&](const Byte* p,size_t n){return crypto_sign_ed25519ph_update(&state,p,n);});
+}
+template<bool fromFile> static Value signFile(int,Args a){
+    auto seed=fromFile?loadKey(a[0],true):decode(a[0],crypto_sign_SEEDBYTES,crypto_sign_SEEDBYTES);
+    crypto_sign_ed25519ph_state state;
+    prehash(state,a[1]);
+    Buffer pk(crypto_sign_PUBLICKEYBYTES), sk(crypto_sign_SECRETKEYBYTES), sig(crypto_sign_BYTES);
+    check(!crypto_sign_seed_keypair(pk.data(),sk.data(),seed.data()) &&
+          !crypto_sign_ed25519ph_final_create(&state,sig.data(),nullptr,sk.data()),"ファイル署名失敗");
+    return hexOut(sig);
+}
+static Value verifyFile(int,Args a){
+    auto pk=decode(a[0],crypto_sign_PUBLICKEYBYTES,crypto_sign_PUBLICKEYBYTES);
+    auto sig=decode(a[2],crypto_sign_BYTES,crypto_sign_BYTES);
+    crypto_sign_ed25519ph_state state;
+    prehash(state,a[1]);
+    return hajimu_bool(!crypto_sign_ed25519ph_final_verify(&state,sig.data(),pk.data()));
 }
 }
 PLUGIN("hajimu_crypto",
     API("乱数生成","random_hex",randomHex,1),
     API("鍵生成","generate_key",key,0),
-    API("ハッシュ","sha256",digest,1),
+    API("ハッシュ","sha256",digest<false>,1),
+    API("ファイルハッシュ","sha256_file",digestFile<false>,1),
+    API("ファイルハッシュ照合","verify_file_sha256",digestFile<true>,2),
     API("パスワード保護","password_hash",hashPassword,1),
     API("パスワード照合","password_verify",verifyPassword,2),
     API("暗号化","encrypt",seal<false>,3),
@@ -206,6 +346,19 @@ PLUGIN("hajimu_crypto",
     API("保存鍵署名","sign_with_key_file",signMessage<true>,2),
     API("保存鍵暗号化","encrypt_with_key_file",seal<true>,3),
     API("保存鍵復号","decrypt_with_key_file",unseal<true>,3),
+    API("ファイル暗号化","encrypt_file",encryptFile<false>,4),
+    API("ファイル復号","decrypt_file",decryptFile<false>,4),
+    API("保存鍵ファイル暗号化","encrypt_file_with_key_file",encryptFile<true>,4),
+    API("保存鍵ファイル復号","decrypt_file_with_key_file",decryptFile<true>,4),
     API("公開鍵","public_key",publicKey<false>,1),
     API("署名","sign",signMessage<false>,2),
-    API("署名検証","verify",verify,3))
+    API("ファイル署名","sign_file",signFile<false>,2),
+    API("保存鍵ファイル署名","sign_file_with_key_file",signFile<true>,2),
+    API("ファイル署名検証","verify_file",verifyFile,3),
+    API("署名検証","verify",verify<false>,3),
+    API("バイト列暗号化","encrypt_bytes",(seal<false,true>),3),
+    API("バイト列復号","decrypt_bytes",(unseal<false,true>),3),
+    API("バイト列ハッシュ","sha256_bytes",digest<true>,1),
+    API("バイト列署名","sign_bytes",(signMessage<false,true>),2),
+    API("保存鍵バイト列署名","sign_bytes_with_key_file",(signMessage<true,true>),2),
+    API("バイト列署名検証","verify_bytes",verify<true>,3))

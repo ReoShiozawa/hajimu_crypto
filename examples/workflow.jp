@@ -1,0 +1,13 @@
+取り込む "./hajimu_crypto.hjp" として C
+// NUL や UTF-8 として読めない値も、整数配列のまま渡す。
+var packet = [0, 255, 128, 13, 10, 0]
+var context = [1, 0, 2]
+var key = C["鍵生成"]()
+var seed = C["鍵生成"]()
+var pub = C["公開鍵"](seed)
+var signature = C["バイト列署名"](seed, packet)
+var box = C["バイト列暗号化"](key, packet, context)
+var restored = C["バイト列復号"](key, box, context)
+表示(C["バイト列署名検証"](pub, restored, signature))
+表示(C["バイト列ハッシュ"](restored) == C["バイト列ハッシュ"](packet))
+表示(C["バイト列署名検証"](pub, [0, 255, 128, 13, 10, 1], signature))

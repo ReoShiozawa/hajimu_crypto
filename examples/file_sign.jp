@@ -1,0 +1,8 @@
+取り込む "./hajimu_crypto.hjp" として C
+var file = "./examples/quickstart.jp"
+var signer = "./private/signing.key"
+var sum = C["ファイルハッシュ"](file)
+var sig = C["保存鍵ファイル署名"](signer, file)
+var pub = C["保存鍵公開鍵"](signer)
+表示(C["ファイルハッシュ照合"](file, sum))
+表示(C["ファイル署名検証"](pub, file, sig))
