@@ -5,6 +5,7 @@
 #include <sodium.h>
 #include <string_view>
 #include <filesystem>
+#include <ctime>
 #ifdef _WIN32
 #include <wincrypt.h>
 #include <dpapi.h>
@@ -241,6 +242,45 @@ template<bool binary> static Value verify(int,Args a){
     auto m=binary?byteInput(a[1],data):input(a[1]);
     return hajimu_bool(!crypto_sign_verify_detached(sig.data(),bytes(m),m.size(),pk.data()));
 }
+// 用途が異なる値を同じ指紋・署名として取り扱わないための固定ドメイン。
+static string purpose(const Value& value){
+    auto p=input(value,128);
+    check(!p.empty() && p.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")==p.npos,
+          "用途は1〜128文字の英数字または._-です");
+    return string(p);
+}
+static string fingerprintPrefix(const Value& value){
+    return "hajimu-fingerprint-v1\n"+purpose(value)+"\n";
+}
+static uint64_t unixTime(const Value& value){
+    double n=num(value);
+    check(n>=0 && n<=253402300799.0 && floor(n)==n,"UTC秒が不正です");
+    return uint64_t(n);
+}
+static string signedFingerprint(Args fields){
+    auto scope=purpose(fields[0]);auto digest=input(fields[1],64);
+    check(digest.size()==64 && digest.find_first_not_of("0123456789abcdef")==digest.npos,
+          "指紋は小文字16進64文字です");
+    auto begin=unixTime(fields[2]),end=unixTime(fields[3]);
+    check(begin<end,"期限の順序が不正です");
+    return "hajimu-signed-fingerprint-v1\n"+scope+"\n"+string(digest)+"\n"+
+           to_string(begin)+"\n"+to_string(end)+"\n";
+}
+static Value signFingerprint(int,Args a){
+    auto seed=loadKey(a[0],true);
+    auto message=signedFingerprint(a+1);
+    Buffer pk(32),sk(64),sig(64);
+    check(!crypto_sign_seed_keypair(pk.data(),sk.data(),seed.data()) &&
+          !crypto_sign_detached(sig.data(),nullptr,bytes(message),message.size(),sk.data()),"署名失敗");
+    return hexOut(sig);
+}
+static Value verifyFingerprint(int,Args a){
+    auto pk=decode(a[0],32,32),sig=decode(a[5],64,64);
+    auto message=signedFingerprint(a+1);
+    auto now=std::time(nullptr);
+    if(now<0 || uint64_t(now)<unixTime(a[3]) || uint64_t(now)>=unixTime(a[4])) return hajimu_bool(false);
+    return hajimu_bool(!crypto_sign_verify_detached(sig.data(),bytes(message),message.size(),pk.data()));
+}
 class FileInput {
 #ifdef _WIN32
     NativeFile file{INVALID_HANDLE_VALUE};
@@ -323,6 +363,28 @@ template<bool compare> static Value digestFile(int,Args a){
     if(compare) return hajimu_bool(!sodium_memcmp(expected.data(),digest.data(),size));
     return hexOut(digest);
 }
+template<bool binary> static Value fingerprint(int,Args a){
+    auto prefix=fingerprintPrefix(a[0]);
+    Buffer data;
+    auto message=binary?byteInput(a[1],data):input(a[1]);
+    crypto_hash_sha256_state state;
+    Buffer digest(crypto_hash_sha256_BYTES);
+    check(!crypto_hash_sha256_init(&state)&&
+          !crypto_hash_sha256_update(&state,bytes(prefix),prefix.size())&&
+          !crypto_hash_sha256_update(&state,bytes(message),message.size())&&
+          !crypto_hash_sha256_final(&state,digest.data()),"指紋計算失敗");
+    return hexOut(digest);
+}
+static Value fingerprintFile(int,Args a){
+    auto prefix=fingerprintPrefix(a[0]);
+    crypto_hash_sha256_state state;
+    Buffer digest(crypto_hash_sha256_BYTES);
+    check(!crypto_hash_sha256_init(&state)&&
+          !crypto_hash_sha256_update(&state,bytes(prefix),prefix.size()),"指紋初期化失敗");
+    streamFile(a[1],[&](const Byte* p,size_t n){return crypto_hash_sha256_update(&state,p,n);});
+    check(!crypto_hash_sha256_final(&state,digest.data()),"指紋計算失敗");
+    return hexOut(digest);
+}
 static void prehash(crypto_sign_ed25519ph_state& state,const Value& path){
     // ファイル専用の Ed25519ph。文字列署名の Ed25519 とは別形式。
     check(!crypto_sign_ed25519ph_init(&state),"署名初期化失敗");
@@ -348,6 +410,11 @@ static Value verifyFile(int,Args a){
 PLUGIN("hajimu_crypto",
     API("乱数生成","random_hex",randomHex,1),
     API("トークン照合","verify_token",verifyToken,2),
+    API("用途付き指紋","fingerprint",fingerprint<false>,2),
+    API("用途付きバイト列指紋","fingerprint_bytes",fingerprint<true>,2),
+    API("用途付きファイル指紋","fingerprint_file",fingerprintFile,2),
+    API("期限付き保存鍵指紋署名","sign_fingerprint",signFingerprint,5),
+    API("期限付き指紋署名検証","verify_fingerprint",verifyFingerprint,6),
     API("鍵生成","generate_key",key,0),
     API("ハッシュ","sha256",digest<false>,1),
     API("ファイルハッシュ","sha256_file",digestFile<false>,1),
