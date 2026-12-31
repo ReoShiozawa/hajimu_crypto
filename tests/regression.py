@@ -34,6 +34,17 @@ def call(name, *args, fail=False):
 with tempfile.TemporaryDirectory(dir=root) as tmp:
     folder = Path(tmp)
     assert run("examples/quickstart.jp") == ["秘密", "真", "真"]
+    # 公開関数を両名で呼び、正規の発行形式だけを比較する。
+    issued = call("乱数生成", 32)
+    assert len(issued) == 64
+    assert call("トークン照合", issued, issued) == "真"
+    fixed = "ab" * 32
+    for candidate in [fixed[:-1], fixed+"0", "", "0"+fixed[1:], fixed[:-1]+"0",
+                      fixed.upper(), "!"*64, "あ"*64, 32, []]:
+        assert call("verify_token", fixed, candidate) == "偽"
+    for malformed in [fixed.upper(), "x"*64, 32, []]:
+        assert call("verify_token", malformed, fixed) == "偽"
+        assert call("verify_token", malformed, malformed) == "偽"
     private = folder / "private"
     private.mkdir(mode=0o700)
     keypath = private / "records.key"

@@ -82,6 +82,21 @@ static Value randomHex(int,Args a){
     randombytes_buf(b.data(),b.size());
     return hexOut(b);
 }
+// random_hex(32) が返す表記を、そのままトークンの公開仕様にする。
+static Value verifyToken(int, Args a) {
+    init();
+    constexpr size_t tokenChars = 64;
+    for (int i = 0; i < 2; ++i) {
+        if (a[i].type != VALUE_STRING || a[i].string.data == nullptr ||
+            a[i].string.byte_length != tokenChars) return hajimu_bool(false);
+    }
+    // 入力した人が知っている候補だけを検査する。長さは確認済みで、途中の NUL も拒否。
+    string_view supplied(a[1].string.data, tokenChars);
+    if (supplied.find_first_not_of("0123456789abcdef") != string_view::npos)
+        return hajimu_bool(false);
+    // 正規形の候補と一致すれば保存値も正規形。秘密の保存値は直接走査・複製しない。
+    return hajimu_bool(sodium_memcmp(a[0].string.data, supplied.data(), tokenChars) == 0);
+}
 static Value key(int,Args){
     init();
     Buffer b(32);
@@ -332,6 +347,7 @@ static Value verifyFile(int,Args a){
 }
 PLUGIN("hajimu_crypto",
     API("乱数生成","random_hex",randomHex,1),
+    API("トークン照合","verify_token",verifyToken,2),
     API("鍵生成","generate_key",key,0),
     API("ハッシュ","sha256",digest<false>,1),
     API("ファイルハッシュ","sha256_file",digestFile<false>,1),
