@@ -261,3 +261,17 @@ nonce は暗号化ごとに内部生成。aad は保存先の識別子などを�
 
 試験は実際の .hjp をロードし、RFC 8032 の署名例、SHA-256、誤パスワード、
 長さ境界、改ざん、空本文、日本語などを確認する。
+
+## 用途を分離した指紋と期限付き署名
+
+| 日本語/English | 契約 |
+|---|---|
+| 用途付き指紋 / fingerprint(purpose,text) | SHA-256、用途文字列・本文を入力 |
+| 用途付きバイト列指紋 / fingerprint_bytes(purpose,bytes) | 同じ形式でバイト列を入力 |
+| 用途付きファイル指紋 / fingerprint_file(purpose,path) | ファイルを分割読込して同じ形式でハッシュ |
+| 期限付き保存鍵指紋署名 / sign_fingerprint(keyPath,purpose,digest,notBefore,expires) | 保存した署名鍵で用途・指紋・UTC秒2つを署名 |
+| 期限付き指紋署名検証 / verify_fingerprint(publicKey,purpose,digest,notBefore,expires,signature) | 事前に信頼した公開鍵で署名と有効時間を検証 |
+
+用途は1〜128文字のASCII英数字または `._-`。例えば `cache.v1` と `document.v1` を分離すると、同じ本文でも別の指紋になります。指紋計算の入力は UTF-8の `hajimu-fingerprint-v1\n` + 用途 + 改行 + 本文バイト列です。署名対象も固定の `hajimu-signed-fingerprint-v1` ドメインに用途、64桁の小文字16進指紋、開始と終了のUTC秒の整数を改行で並べます。
+
+検証はOSの実時間で `notBefore <= 現在 < expires` の範囲にある場合のみ成功します。署名された開始・終了・用途・指紋のいずれかが異なれば失敗。署名だけで利用者認証や文書内容の妥当性・失効・リプレイ防止を保証しません。公開鍵の固定、有効期間と失効台帳、アップロード/適用権限、文書の正規化はアプリ側で管理します。

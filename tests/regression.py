@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 binary = Path(sys.argv[1]).resolve().as_posix()
 root = Path(__file__).resolve().parents[1]
@@ -82,6 +83,28 @@ with tempfile.TemporaryDirectory(dir=root) as tmp:
     if os.name != "nt":
         assert signing.stat().st_mode & 0o777 == 0o600
     public = call("public_key_from_file", sp)
+    # Same bytes in separate domains must produce different fingerprints.
+    sample="日本語"
+    fp=call("用途付き指紋","document.v1",sample)
+    assert fp==hashlib.sha256(b"hajimu-fingerprint-v1\ndocument.v1\n"+sample.encode()).hexdigest()
+    assert call("fingerprint_bytes","document.v1",list(sample.encode()))==fp
+    fpfile=private/"fingerprint.txt"
+    fpfile.write_bytes(sample.encode())
+    assert call("fingerprint_file","document.v1",fpfile.as_posix())==fp
+    assert call("fingerprint","cache.v1",sample)!=fp
+    call("fingerprint","bad purpose",sample,fail=True)
+    now=int(time.time())
+    sig=call("期限付き保存鍵指紋署名",sp,"document.v1",fp,now-30,now+300)
+    assert call("期限付き指紋署名検証",public,"document.v1",fp,now-30,now+300,sig)=="真"
+    assert call("verify_fingerprint",public,"cache.v1",fp,now-30,now+300,sig)=="偽"
+    assert call("verify_fingerprint",public,"document.v1","0"*64,now-30,now+300,sig)=="偽"
+    assert call("verify_fingerprint",public,"document.v1",fp,now-30,now+301,sig)=="偽"
+    other=call("public_key",call("generate_key"))
+    assert call("verify_fingerprint",other,"document.v1",fp,now-30,now+300,sig)=="偽"
+    expired=call("sign_fingerprint",sp,"document.v1",fp,now-300,now-30)
+    assert call("verify_fingerprint",public,"document.v1",fp,now-300,now-30,expired)=="偽"
+    future=call("sign_fingerprint",sp,"document.v1",fp,now+30,now+300)
+    assert call("verify_fingerprint",public,"document.v1",fp,now+30,now+300,future)=="偽"
     signature = call("保存鍵署名", sp, "請求書")
     assert call("verify", public, "請求書", signature) == "真"
     assert call("署名検証", public, "別の文書", signature) == "偽"
