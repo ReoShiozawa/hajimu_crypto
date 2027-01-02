@@ -281,6 +281,44 @@ static Value verifyFingerprint(int,Args a){
     if(now<0 || uint64_t(now)<unixTime(a[3]) || uint64_t(now)>=unixTime(a[4])) return hajimu_bool(false);
     return hajimu_bool(!crypto_sign_verify_detached(sig.data(),bytes(message),message.size(),pk.data()));
 }
+
+// 事前に固定された現行鍵から新鍵への移行を、標準Ed25519の分離署名2本で確認。
+// 鍵の保存先や信頼状態を変更しない。世代の永続化と失効判断は呼出側の責務。
+static string canonicalPublic(const Value& v){
+    auto s=input(v,64);
+    check(s.size()==64&&s.find_first_not_of("0123456789abcdef")==s.npos,
+        "公開鍵は小文字16進64文字です");
+    return string(s);
+}
+static string rotationMessage(Args a){
+    auto scope=purpose(a[0]);auto old=canonicalPublic(a[2]),next=canonicalPublic(a[3]);
+    int current=integer(a[1],0,2147483646);
+    auto begin=unixTime(a[4]),end=unixTime(a[5]);
+    check(old!=next&&begin<end&&end-begin<=31u*86400u,"鍵または移行期限が不正です");
+    return "hajimu-artifact-key-rotation-v1\n"+scope+"\n"+to_string(current)+"\n"+
+        to_string(current+1)+"\n"+old+"\n"+next+"\n"+to_string(begin)+"\n"+to_string(end)+"\n";
+}
+static Value signRotation(int,Args a){
+    auto message=rotationMessage(a+1);
+    auto seed=loadKey(a[0],true);
+    Buffer pub(32),secret(64),sig(64);
+    check(!crypto_sign_seed_keypair(pub.data(),secret.data(),seed.data()),"鍵生成失敗");
+    auto old=decode(a[3],32,32),next=decode(a[4],32,32);
+    check(sodium_memcmp(pub.data(),old.data(),32)==0||sodium_memcmp(pub.data(),next.data(),32)==0,
+        "移行の公開鍵に対応する署名鍵が必要です");
+    check(!crypto_sign_detached(sig.data(),nullptr,bytes(message),message.size(),secret.data()),"署名失敗");
+    return hexOut(sig);
+}
+static Value verifyRotation(int,Args a){
+    auto message=rotationMessage(a);
+    auto old=decode(a[2],32,32),next=decode(a[3],32,32);
+    auto oldSig=decode(a[6],64,64),nextSig=decode(a[7],64,64);
+    auto now=std::time(nullptr);
+    if(now<0||uint64_t(now)<unixTime(a[4])||uint64_t(now)>=unixTime(a[5]))return hajimu_bool(false);
+    int v1=crypto_sign_verify_detached(oldSig.data(),bytes(message),message.size(),old.data());
+    int v2=crypto_sign_verify_detached(nextSig.data(),bytes(message),message.size(),next.data());
+    return hajimu_bool(v1==0&&v2==0);
+}
 class FileInput {
 #ifdef _WIN32
     NativeFile file{INVALID_HANDLE_VALUE};
@@ -415,6 +453,8 @@ PLUGIN("hajimu_crypto",
     API("用途付きファイル指紋","fingerprint_file",fingerprintFile,2),
     API("期限付き保存鍵指紋署名","sign_fingerprint",signFingerprint,5),
     API("期限付き指紋署名検証","verify_fingerprint",verifyFingerprint,6),
+    API("保存鍵移行署名","sign_key_rotation",signRotation,7),
+    API("鍵移行二重検証","verify_key_rotation",verifyRotation,8),
     API("鍵生成","generate_key",key,0),
     API("ハッシュ","sha256",digest<false>,1),
     API("ファイルハッシュ","sha256_file",digestFile<false>,1),
